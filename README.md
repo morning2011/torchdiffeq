@@ -74,6 +74,28 @@ Both the event time and final state are returned from `odeint_event`, and can be
 
 The numerical precision for the event time is determined by the `atol` argument.
 
+### Per-trajectory (batched) events
+
+By default a solve terminates at the *earliest* event anywhere in the state. When the leading dimension of `y0` indexes a batch of independent trajectories, each reaching its event at a different time, pass `batch_events=True` to terminate every trajectory at its own first event instead:
+```
+from torchdiffeq import odeint_event
+
+# y0 has shape (batch_size, ...); event_fn may be written for one trajectory
+# (e.g. `lambda t, y: y[..., 0] - threshold`) or vectorised over the batch.
+event_t, terminal = odeint_event(
+    func, y0, t0, event_fn=event_fn, batch_events=True, odeint_interface=odeint_adjoint,
+)
+# event_t: (batch_size,), terminal: same shape as y0
+```
+The per-trajectory option is available in `odeint`, `odeint_adjoint` and `odeint_event` (and is also accepted inside `options`, e.g. `options={'batch_events': True}`). The dedicated `odeint_event_batched(func, y0, t0, event_fn=event_fn, ...)` entry point always uses this mode.
+
+Each trajectory is solved independently, so:
+ - Event times, terminal states and gradients for a trajectory match an equivalent standalone solve.
+ - Reordering the batch permutes the results correspondingly, and simultaneous events are handled without one trajectory overwriting another.
+ - Omitting the option keeps the original global earliest-event behaviour.
+
+Use `batch_dim=` to select a different batch axis (default `0`).
+
 See example of simulating and differentiating through a bouncing ball in [`examples/bouncing_ball.py`](./examples/bouncing_ball.py). See example code for learning a simple event function in [`examples/learn_physics.py`](./examples/learn_physics.py).
 
 <p align="center">

@@ -1,7 +1,8 @@
 import warnings
 import torch
 import torch.nn as nn
-from .odeint import SOLVERS, odeint
+from .odeint import SOLVERS, odeint, _check_batch_state, _stack_trajectories
+from .event_handling import _resolve_batch_event_flags, select_batch, prepare_batch_event_fn
 from .misc import _check_inputs, _flat_to_shape, _mixed_norm, _all_callback_names, _all_adjoint_callback_names
 
 
@@ -154,7 +155,18 @@ class OdeintAdjointMethod(torch.autograd.Function):
 
 
 def odeint_adjoint(func, y0, t, *, rtol=1e-7, atol=1e-9, method=None, options=None, event_fn=None,
-                   adjoint_rtol=None, adjoint_atol=None, adjoint_method=None, adjoint_options=None, adjoint_params=None):
+                   adjoint_rtol=None, adjoint_atol=None, adjoint_method=None, adjoint_options=None, adjoint_params=None,
+                   **kwargs):
+
+    batch_events, batch_dim, kwargs, options = _resolve_batch_event_flags(kwargs, options)
+    if event_fn is not None and batch_events:
+        return _odeint_adjoint_batched_event(
+            func, y0, t, rtol=rtol, atol=atol, method=method, options=options, event_fn=event_fn,
+            adjoint_rtol=adjoint_rtol, adjoint_atol=adjoint_atol, adjoint_method=adjoint_method,
+            adjoint_options=adjoint_options, adjoint_params=adjoint_params, batch_dim=batch_dim, **kwargs)
+    if kwargs:
+        unknown = ', '.join(sorted(kwargs))
+        raise TypeError("odeint_adjoint() got unexpected keyword arguments: {}".format(unknown))
 
     # We need this in order to access the variables inside this module,
     # since we have no other way of getting variables along the execution path.
@@ -221,6 +233,39 @@ def odeint_adjoint(func, y0, t, *, rtol=1e-7, atol=1e-9, method=None, options=No
         return solution
     else:
         return event_t, solution
+
+
+def _odeint_adjoint_batched_event(func, y0, t, *, rtol, atol, method, options, event_fn,
+                                  adjoint_rtol, adjoint_atol, adjoint_method, adjoint_options,
+                                  adjoint_params, batch_dim, **kwargs):
+    """Adjoint-mode counterpart of the per-trajectory event termination.
+
+    Each trajectory is solved (and differentiated) independently, exactly as a
+    standalone ``odeint_adjoint`` event solve would, and the per-trajectory
+    results are stacked. This keeps event times, terminal states and gradients
+    for a given trajectory independent of the rest of the batch.
+    """
+    tensors = (y0,) if torch.is_tensor(y0) else tuple(y0)
+    n = _check_batch_state(y0, batch_dim)
+
+    t = t.to(tensors[0].device)
+    event_fn_single = prepare_batch_event_fn(event_fn, t[0], y0, batch_dim)
+
+    event_times = []
+    terminal_states = []
+    for index in range(n):
+        y0_single = select_batch(y0, index, batch_dim)
+        event_t, solution = odeint_adjoint(
+            func, y0_single, t, rtol=rtol, atol=atol, method=method, options=options,
+            event_fn=event_fn_single, adjoint_rtol=adjoint_rtol, adjoint_atol=adjoint_atol,
+            adjoint_method=adjoint_method, adjoint_options=adjoint_options,
+            adjoint_params=adjoint_params, **kwargs)
+        event_times.append(event_t.reshape(()))
+        terminal_states.append(solution[-1])
+
+    event_t = torch.stack(event_times)
+    terminal = _stack_trajectories(terminal_states, batch_dim)
+    return event_t, terminal
 
 
 def find_parameters(module):

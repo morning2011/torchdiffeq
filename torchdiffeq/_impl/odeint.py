@@ -15,6 +15,10 @@ from .tsit5 import Tsit5Solver
 from .scipy_wrapper import ScipyWrapperODESolver
 from .misc import _check_inputs, _flat_to_shape
 from .interp import _interp_evaluate
+from .event_handling import (_resolve_batch_event_flags,
+                             batch_size,
+                             select_batch,
+                             prepare_batch_event_fn)
 
 SOLVERS = {
     'dopri8': Dopri8Solver,
@@ -46,7 +50,7 @@ SOLVERS = {
 }
 
 
-def odeint(func, y0, t, *, rtol=1e-7, atol=1e-9, method=None, options=None, event_fn=None):
+def odeint(func, y0, t, *, rtol=1e-7, atol=1e-9, method=None, options=None, event_fn=None, **kwargs):
     """Integrate a system of ordinary differential equations.
 
     Solves the initial value problem for a non-stiff system of first order ODEs:
@@ -76,6 +80,11 @@ def odeint(func, y0, t, *, rtol=1e-7, atol=1e-9, method=None, options=None, even
         event_fn: Function that maps the state `y` to a Tensor. The solve terminates when
             event_fn evaluates to zero. If this is not None, all but the first elements of
             `t` are ignored.
+        batch_events: optional bool (default False). If True, `event_fn` is applied
+            independently to each trajectory in a batch (the leading dimension of `y0`),
+            and the solve returns one event time and terminal state per trajectory. Only
+            meaningful together with `event_fn`. May equivalently be passed inside
+            `options` or as `batch_dim=` / `event_mode='batch'`.
 
     Returns:
         y: Tensor, where the first dimension corresponds to different
@@ -86,6 +95,15 @@ def odeint(func, y0, t, *, rtol=1e-7, atol=1e-9, method=None, options=None, even
     Raises:
         ValueError: if an invalid `method` is provided.
     """
+
+    batch_events, batch_dim, kwargs, options = _resolve_batch_event_flags(kwargs, options)
+
+    if event_fn is not None and batch_events:
+        return _odeint_batched_event(func, y0, t, rtol=rtol, atol=atol, method=method, options=options,
+                                     event_fn=event_fn, batch_dim=batch_dim, **kwargs)
+    if kwargs:
+        unknown = ', '.join(sorted(kwargs))
+        raise TypeError("odeint() got unexpected keyword arguments: {}".format(unknown))
 
     shapes, func, y0, t, rtol, atol, method, options, event_fn, t_is_reversed = _check_inputs(func, y0, t, rtol, atol, method, options, event_fn, SOLVERS)
 
@@ -108,8 +126,122 @@ def odeint(func, y0, t, *, rtol=1e-7, atol=1e-9, method=None, options=None, even
         return event_t, solution
 
 
-def odeint_dense(func, y0, t0, t1, *, rtol=1e-7, atol=1e-9, method=None, options=None):
+def _stack_trajectories(values, batch_dim):
+    """Stack one state per trajectory along `batch_dim` of an unbatched state.
 
+    `batch_dim` is interpreted relative to the *batched* state. Supports Tensors
+    and tuples of Tensors.
+    """
+    if torch.is_tensor(values[0]):
+        return torch.stack(values, dim=batch_dim % (values[0].ndim + 1))
+    return tuple(_stack_trajectories([value[i] for value in values], batch_dim) for i in range(len(values[0])))
+
+
+def _check_batch_state(y0, batch_dim):
+    tensors = (y0,) if torch.is_tensor(y0) else tuple(y0)
+    if len(tensors) == 0:
+        raise ValueError("y0 must be a Tensor or a non-empty tuple of Tensors.")
+    n = batch_size(y0, batch_dim)
+    if n == 0:
+        raise ValueError("The batch dimension of y0 is empty; nothing to integrate.")
+    return n
+
+
+def _odeint_batched_event(func, y0, t, *, rtol, atol, method, options, event_fn, batch_dim, **kwargs):
+    """Integrate a batch of trajectories, each terminated at its own first event.
+
+    Every trajectory is solved independently with the standard (global) event
+    machinery on the unbatched sub-state, and the per-trajectory event times and
+    terminal states are stacked back together. This makes the returned results
+    invariant to the ordering of the batch and guarantees that one trajectory's
+    termination never affects another's; it also means each trajectory's event
+    time, terminal state and gradients agree with a standalone ``odeint_event``
+    call to solver precision.
+
+    Returns:
+        event_t: Tensor of shape ``(batch_size,)`` with each trajectory's first event time.
+        terminal: The terminal state of each trajectory, stacked along `batch_dim`
+            (i.e. the same layout as `y0`).
+    """
+    if len(t) < 1:
+        raise ValueError("t must contain at least the initial time point.")
+    tensors = (y0,) if torch.is_tensor(y0) else tuple(y0)
+    n = _check_batch_state(y0, batch_dim)
+
+    t = t.to(tensors[0].device)
+    event_fn_single = prepare_batch_event_fn(event_fn, t[0], y0, batch_dim)
+
+    event_times = []
+    terminal_states = []
+    for index in range(n):
+        y0_single = select_batch(y0, index, batch_dim)
+        event_t, solution = odeint(func, y0_single, t, rtol=rtol, atol=atol, method=method,
+                                   options=options, event_fn=event_fn_single, **kwargs)
+        event_times.append(event_t.reshape(()))
+        terminal_states.append(solution[-1])
+
+    event_t = torch.stack(event_times)
+    terminal = _stack_trajectories(terminal_states, batch_dim)
+    return event_t, terminal
+
+
+def _trajectory_time(t0, index):
+    if not torch.is_tensor(t0) or t0.numel() == 1:
+        return t0
+    return t0.reshape(-1)[index]
+
+
+def _odeint_event_batched(func, y0, t0, *, event_fn, reverse_time, odeint_interface, batch_dim, **kwargs):
+    """Per-trajectory event termination for `odeint_event`.
+
+    Returns event times of shape ``(batch_size,)`` and each trajectory's terminal
+    state, with results for a given trajectory identical to solving it on its own.
+    """
+    tensors = (y0,) if torch.is_tensor(y0) else tuple(y0)
+    n = _check_batch_state(y0, batch_dim)
+
+    if not torch.is_tensor(t0):
+        t0 = torch.as_tensor(t0, dtype=tensors[0].dtype, device=tensors[0].device)
+    else:
+        t0 = t0.to(tensors[0].device)
+
+    event_fn_single = prepare_batch_event_fn(event_fn, t0.reshape(-1)[0] if t0.numel() > 1 else t0,
+                                             y0, batch_dim)
+
+    event_times = []
+    terminal_states = []
+    for index in range(n):
+        y0_single = select_batch(y0, index, batch_dim)
+        event_t, solution = odeint_event(func, y0_single, _trajectory_time(t0, index),
+                                         event_fn=event_fn_single, reverse_time=reverse_time,
+                                         odeint_interface=odeint_interface, **kwargs)
+        event_times.append(event_t.reshape(()))
+        terminal_states.append(solution[-1])
+
+    event_t = torch.stack(event_times)
+    terminal = _stack_trajectories(terminal_states, batch_dim)
+    return event_t, terminal
+
+
+def odeint_event_batched(func, y0, t0, *, event_fn, reverse_time=False, odeint_interface=odeint,
+                         batch_dim=0, **kwargs):
+    """Per-trajectory version of `odeint_event` for a batch of initial states.
+
+    Each trajectory in `y0` (along `batch_dim`) is integrated until its own first
+    event, independently of the rest of the batch. Returns event times of shape
+    ``(batch_size,)`` and each trajectory's terminal state.
+
+    Batch flags accidentally forwarded via `kwargs` (e.g. ``batch_events=True``)
+    are consumed rather than passed on, so this entry point is always batched.
+    """
+    _, batch_dim_kw, kwargs, _ = _resolve_batch_event_flags(kwargs, None)
+    if batch_dim == 0:
+        batch_dim = batch_dim_kw
+    return _odeint_event_batched(func, y0, t0, event_fn=event_fn, reverse_time=reverse_time,
+                                 odeint_interface=odeint_interface, batch_dim=batch_dim, **kwargs)
+
+
+def odeint_dense(func, y0, t0, t1, *, rtol=1e-7, atol=1e-9, method=None, options=None):
     assert torch.is_tensor(y0)  # TODO: handle tuple of tensors
 
     t = torch.tensor([t0, t1]).to(t0)
@@ -159,6 +291,16 @@ def odeint_dense(func, y0, t0, t1, *, rtol=1e-7, atol=1e-9, method=None, options
 
 def odeint_event(func, y0, t0, *, event_fn, reverse_time=False, odeint_interface=odeint, **kwargs):
     """Automatically links up the gradient from the event time."""
+
+    options = kwargs.pop('options', None)
+    batch_events, batch_dim, kwargs, options = _resolve_batch_event_flags(kwargs, options)
+    if batch_events:
+        return _odeint_event_batched(func, y0, t0, event_fn=event_fn, reverse_time=reverse_time,
+                                     odeint_interface=odeint_interface, batch_dim=batch_dim,
+                                     options=options, **kwargs)
+
+    if options is not None:
+        kwargs['options'] = options
 
     if reverse_time:
         t = torch.cat([t0.reshape(-1), t0.reshape(-1).detach() - 1.0])
