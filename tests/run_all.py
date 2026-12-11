@@ -1,5 +1,6 @@
 import unittest
 from api_tests import *
+from dense_tests import *
 from event_tests import *
 from gradient_tests import *
 from norm_tests import *

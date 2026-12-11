@@ -14,7 +14,7 @@ from .dopri8 import Dopri8Solver
 from .tsit5 import Tsit5Solver
 from .scipy_wrapper import ScipyWrapperODESolver
 from .misc import _check_inputs, _flat_to_shape
-from .interp import _interp_evaluate
+from .interp import _interp_evaluate, _interp_evaluate_batched
 
 SOLVERS = {
     'dopri8': Dopri8Solver,
@@ -109,6 +109,31 @@ def odeint(func, y0, t, *, rtol=1e-7, atol=1e-9, method=None, options=None, even
 
 
 def odeint_dense(func, y0, t0, t1, *, rtol=1e-7, atol=1e-9, method=None, options=None):
+    """Integrate an ODE and return a dense-output function over `[t0, t1]`.
+
+    Args:
+        func: Function that maps a scalar Tensor `t` and a Tensor holding the
+            state `y` into a Tensor of state derivatives with respect to time.
+        y0: N-D Tensor giving the initial value of `y` at time `t0`; any
+            leading dimensions are treated as a batch of trajectories.
+        t0: Scalar Tensor giving the start of the integration interval.
+        t1: Scalar Tensor giving the end of the integration interval.
+        rtol, atol: optional floats specifying the integration tolerances.
+        method: optional string; only `'dopri5'` is currently supported.
+        options: optional dict of additional solver options.
+
+    Returns:
+        A callable `dense_output_fn` that reads back states without making any
+        further calls to `func`. It accepts either:
+          - a scalar time (a 0-D Tensor or a python number), in which case it
+            returns a Tensor of the same shape as `y0` holding the state of
+            every trajectory at that time, or
+          - a (possibly multi-dimensional) Tensor of query times, in which case
+            it returns a Tensor of shape `t_eval.shape + y0.shape` with one
+            state per query. Each query may be any time within the closed
+            interval `[t0, t1]`; queries need not be sorted and the result for
+            a given time is independent of the surrounding queries.
+    """
 
     assert torch.is_tensor(y0)  # TODO: handle tuple of tensors
 
@@ -147,12 +172,43 @@ def odeint_dense(func, y0, t0, t1, *, rtol=1e-7, atol=1e-9, method=None, options
     times = torch.stack(times).reshape(-1).cpu()
     interp_coeffs = torch.stack(interp_coeffs)
 
+    # The last accepted step may overshoot the requested final time, so the
+    # legal query interval is the one requested by the caller, not the grid.
+    interval_start = t[0].to(times)
+    interval_end = t[-1].to(times)
+
     def dense_output_fn(t_eval):
-        idx = torch.searchsorted(times, t_eval, side="right")
+        if not torch.is_tensor(t_eval) or t_eval.ndim == 0:
+            # Single time point: return the state of every trajectory in the
+            # batch, with the same shape as the initial state.
+            idx = torch.searchsorted(times, t_eval, side="right")
+            # A query at the final grid time must reuse the last accepted
+            # step's interval rather than indexing past the end of the grid.
+            idx = min(idx, len(times) - 1)
+            t0 = times[idx - 1]
+            t1 = times[idx]
+            coef = [interp_coeffs[idx - 1][i] for i in range(interp_coeffs.shape[1])]
+            return _interp_evaluate(coef, t0, t1, t_eval)
+
+        # A batch of query times, one state per query. Each query is mapped
+        # onto the accepted step that contains it, independently of the order
+        # in which the queries are given.
+        query_shape = t_eval.shape
+        t_eval_flat = t_eval.reshape(-1).to(times)
+        if bool((t_eval_flat < interval_start).any()) or bool((t_eval_flat > interval_end).any()):
+            raise ValueError(
+                "t_eval must lie within the closed integration interval [{}, {}], got values outside it."
+                .format(interval_start.item(), interval_end.item())
+            )
+        idx = torch.searchsorted(times, t_eval_flat, side="right")
+        # Queries exactly at the final grid time belong to the last accepted
+        # step rather than an interval past the end of the grid.
+        idx = torch.clamp(idx, max=len(times) - 1)
         t0 = times[idx - 1]
         t1 = times[idx]
-        coef = [interp_coeffs[idx - 1][i] for i in range(interp_coeffs.shape[1])]
-        return _interp_evaluate(coef, t0, t1, t_eval)
+        coef = interp_coeffs[idx - 1]
+        result = _interp_evaluate_batched(coef, t0, t1, t_eval_flat)
+        return result.reshape(*query_shape, *solver.y0.shape)
 
     return dense_output_fn
 

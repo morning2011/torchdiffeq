@@ -46,3 +46,43 @@ def _interp_evaluate(coefficients, t0, t1, t):
         total = total + x_power * coefficient
 
     return total
+
+
+def _interp_evaluate_batched(coefficients, t0, t1, t):
+    """Evaluate polynomial interpolation at a batch of time points.
+
+    Each element of `t` is interpolated within the interval given by the
+    corresponding elements of `t0` and `t1`, using the corresponding
+    coefficients.
+
+    Args:
+        coefficients: Tensor of coefficients with shape
+            `(num_queries, num_coefficients, *state_shape)`, obtained by
+            indexing the stacked per-step coefficient tensors.
+        t0: 1-D Tensor with shape `(num_queries,)` giving the start of each
+            interval.
+        t1: 1-D Tensor with shape `(num_queries,)` giving the end of each
+            interval.
+        t: 1-D Tensor with shape `(num_queries,)` giving the desired
+            interpolation points.
+
+    Returns:
+        Tensor with shape `(num_queries, *state_shape)` holding the
+        interpolated states. For a single query this matches the result of
+        `_interp_evaluate` on the corresponding interval.
+    """
+
+    assert ((t0 <= t) & (t <= t1)).all(), \
+        'invalid interpolation, fails `t0 <= t <= t1`: {}, {}, {}'.format(t0, t, t1)
+    x = ((t - t0) / (t1 - t0)).to(coefficients.dtype)
+    # Align the query dimension with the leading axis so that the arithmetic
+    # broadcasts over the trailing state dimensions.
+    x = x.reshape(x.shape + (1,) * (coefficients.ndim - 2))
+
+    total = coefficients[:, 0] + x * coefficients[:, 1]
+    x_power = x
+    for i in range(2, coefficients.shape[1]):
+        x_power = x_power * x
+        total = total + x_power * coefficients[:, i]
+
+    return total
