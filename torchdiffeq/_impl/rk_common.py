@@ -4,7 +4,9 @@ import torch
 from .event_handling import find_event
 from .interp import _interp_evaluate, _interp_fit
 from .misc import (_compute_error_ratio,
+                   _compute_per_trajectory_error_ratios,
                    _select_initial_step,
+                   _per_trajectory_control_norm,
                    _optimal_step_size,
                    _handle_unused_kwargs)
 from .misc import Perturb
@@ -174,8 +176,16 @@ class RKAdaptiveStepsizeODESolver(AdaptiveStepsizeEventODESolver):
                  dfactor=0.2,
                  max_num_steps=2 ** 31 - 1,
                  dtype=torch.float64,
+                 per_trajectory_tol=False,
                  **kwargs):
         super(RKAdaptiveStepsizeODESolver, self).__init__(dtype=dtype, y0=y0, **kwargs)
+
+        # When True, the error ratio is computed independently for every
+        # trajectory along the leading (batch) dimension and the shared step
+        # size is controlled by the worst trajectory. This prevents easy
+        # trajectories (e.g. stationary ones) from diluting the error of a
+        # demanding trajectory under a pooled norm.
+        self.per_trajectory_tol = bool(per_trajectory_tol)
 
         # We use mixed precision. y has its original dtype (probably float32), whilst all 'time'-like objects use
         # `dtype` (defaulting to float64).
@@ -214,8 +224,15 @@ class RKAdaptiveStepsizeODESolver(AdaptiveStepsizeEventODESolver):
         t0 = t[0]
         f0 = self.func(t[0], self.y0)
         if self.first_step is None:
+            if self.per_trajectory_tol and self.y0.ndimension() >= 1:
+                # Drive the initial-step heuristic with the worst trajectory's
+                # metric, matching the per-step max aggregation below so the
+                # shared step sequence tracks each demanding trajectory.
+                initial_norm = _per_trajectory_control_norm(self.norm)
+            else:
+                initial_norm = self.norm
             first_step = _select_initial_step(self.func, t[0], self.y0, self.order - 1, self.rtol, self.atol,
-                                              self.norm, f0=f0)
+                                              initial_norm, f0=f0)
         else:
             first_step = self.first_step
         self.rk_state = _RungeKuttaState(self.y0, f0, t[0], t[0], first_step, [self.y0] * 5)
@@ -320,7 +337,16 @@ class RKAdaptiveStepsizeODESolver(AdaptiveStepsizeEventODESolver):
         ########################################################
         #                     Error Ratio                      #
         ########################################################
-        error_ratio = _compute_error_ratio(y1_error, self.rtol, self.atol, y0, y1, self.norm)
+        if self.per_trajectory_tol and y0.ndimension() >= 1:
+            # One ratio per trajectory; the shared step is accepted and sized
+            # against the worst trajectory so every trajectory meets its own
+            # accuracy requirement. Aggregating with max makes the result
+            # invariant to batch composition and row ordering.
+            error_ratios = _compute_per_trajectory_error_ratios(
+                y1_error, self.rtol, self.atol, y0, y1, self.norm)
+            error_ratio = error_ratios.max()
+        else:
+            error_ratio = _compute_error_ratio(y1_error, self.rtol, self.atol, y0, y1, self.norm)
         accept_step = error_ratio <= 1
 
         # Handle min max stepping

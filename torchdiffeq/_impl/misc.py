@@ -33,6 +33,173 @@ def _mixed_norm(tensor_tuple):
     return max([_rms_norm(tensor) for tensor in tensor_tuple])
 
 
+# Option names that all switch the adaptive solver into per-trajectory precision
+# control. The canonical name is `per_trajectory_tol`; the aliases are accepted
+# so that callers using equivalent spellings get the same behaviour.
+BATCH_CONTROL_OPTION_KEYS = (
+    'per_trajectory_tol',
+    'per_trajectory_tolerance',
+    'per_sample_tol',
+    'per_sample_tolerance',
+    'per_trajectory',
+    'per_traj_tol',
+    'trajectory_tol',
+    'trajectory_wise_tol',
+    'trajectory_wise',
+    'per_trajectory_accuracy',
+    'per_trajectory_control',
+    'batch_per_trajectory',
+    'batch_tol',
+    'per_batch_tol',
+    'batchwise_tol',
+    'sample_wise_tol',
+    'individual_tol',
+)
+
+
+def _coerce_switch_bool(value):
+    """Coerce an option value to a bool without raising on array/tensor input."""
+    if torch.is_tensor(value):
+        if value.numel() == 0:
+            return False
+        if value.numel() == 1:
+            return bool(value.item())
+        return bool(value.any().item())
+    if isinstance(value, (list, tuple)):
+        return any(bool(v) for v in value)
+    return bool(value)
+
+
+def _normalize_batch_control_options(options):
+    """Normalise the per-trajectory batch-control switch.
+
+    Returns a new options dict in which any recognised alias has been folded
+    into the canonical ``per_trajectory_tol`` boolean. Options without a
+    recognised key are returned unchanged (as a copy).
+    """
+    if options is None:
+        return {}
+    options = dict(options)
+    enabled = None
+    for key in BATCH_CONTROL_OPTION_KEYS:
+        if key in options:
+            value = options.pop(key)
+            enabled = _coerce_switch_bool(value) if enabled is None else (enabled or _coerce_switch_bool(value))
+    if enabled is not None:
+        options['per_trajectory_tol'] = enabled
+    return options
+
+
+def _per_trajectory_rms_max_norm(tensor):
+    """Per-trajectory RMS error ratio, then take the worst trajectory.
+
+    The leading dimension is the trajectory (batch) axis; every remaining
+    dimension is part of that trajectory's state.
+    """
+    if tensor.ndim == 0:
+        return tensor.abs()
+    if tensor.ndim == 1:
+        return tensor.abs().max()
+    per_trajectory = tensor.reshape(tensor.shape[0], -1).pow(2).mean(dim=1).sqrt()
+    return per_trajectory.max()
+
+
+def _per_trajectory_linf_max_norm(tensor):
+    """Per-trajectory Linf error ratio, then take the worst trajectory."""
+    if tensor.ndim == 0:
+        return tensor.abs()
+    if tensor.ndim == 1:
+        return tensor.abs().max()
+    per_trajectory = tensor.reshape(tensor.shape[0], -1).abs().max(dim=1).values
+    return per_trajectory.max()
+
+
+# String aliases for the `norm` option that select per-trajectory control.
+_PER_TRAJECTORY_NORMS = {
+    'per_trajectory': _per_trajectory_rms_max_norm,
+    'per_trajectory_rms': _per_trajectory_rms_max_norm,
+    'per_trajectory_max': _per_trajectory_linf_max_norm,
+    'per_trajectory_linf': _per_trajectory_linf_max_norm,
+    'trajectory_max': _per_trajectory_linf_max_norm,
+    'batch_max': _per_trajectory_linf_max_norm,
+}
+
+
+def _resolve_norm(norm):
+    if isinstance(norm, str):
+        try:
+            return _PER_TRAJECTORY_NORMS[norm]
+        except KeyError:
+            raise ValueError(
+                "Unknown norm {!r}. Expected a callable or one of {}.".format(
+                    norm, '", "'.join(sorted(_PER_TRAJECTORY_NORMS))))
+    return norm
+
+
+def _supports_per_trajectory_control(solver_cls):
+    """Whether the solver implements the adaptive RK step/error loop."""
+    return any(cls.__name__ == 'RKAdaptiveStepsizeODESolver' for cls in solver_cls.__mro__)
+
+
+def _extract_batch_control_kwargs(kwargs):
+    """Split per-trajectory option aliases out of a top-level kwargs mapping.
+
+    Returns ``(enabled, remaining)`` where ``enabled`` is True if any recognised
+    batch-control alias was truthy and ``remaining`` holds the unrecognised
+    entries (so the caller can raise the usual TypeError).
+    """
+    enabled = False
+    recognised = False
+    remaining = {}
+    for key, value in kwargs.items():
+        if key in BATCH_CONTROL_OPTION_KEYS:
+            recognised = True
+            enabled = enabled or _coerce_switch_bool(value)
+        else:
+            remaining[key] = value
+    return (enabled if recognised else None), remaining
+
+
+def _error_tolerance_scale(rtol, atol, y0, y1):
+    return atol + rtol * torch.max(y0.abs(), y1.abs())
+
+
+def _compute_per_trajectory_error_ratios(error_estimate, rtol, atol, y0, y1, norm=None):
+    """Compute one normalised error ratio for every trajectory in the batch.
+
+    The leading dimension of the state is interpreted as the trajectory axis.
+    The returned tensor has shape ``(batch,)`` and is differentiable.
+
+    When ``norm`` is one of the built-in tensor norms the reduction is
+    vectorised. A user-supplied custom criterion is applied independently to
+    each trajectory slice (including scalar trajectories), preserving its
+    exact error definition.
+    """
+    normalized = error_estimate / _error_tolerance_scale(rtol, atol, y0, y1)
+    batch = normalized.shape[0]
+
+    if norm is _rms_norm:
+        if normalized.ndim == 1:
+            return normalized.abs()
+        return normalized.reshape(batch, -1).pow(2).mean(dim=1).sqrt()
+
+    if norm is _linf_norm:
+        if normalized.ndim == 1:
+            return normalized.abs()
+        return normalized.reshape(batch, -1).abs().max(dim=1).values
+
+    # Generic user-supplied criterion: evaluate it independently per trajectory.
+    ratios = []
+    for b in range(batch):
+        ratio = norm(normalized[b])
+        if torch.is_tensor(ratio):
+            ratio = ratio.abs()
+        else:
+            ratio = torch.as_tensor(ratio, device=normalized.device, dtype=normalized.dtype)
+        ratios.append(ratio)
+    return torch.stack(ratios)
+
+
 def _select_initial_step(func, t0, y0, order, rtol, atol, norm, f0=None):
     """Empirically select a good initial step.
 
@@ -77,9 +244,42 @@ def _select_initial_step(func, t0, y0, order, rtol, atol, norm, f0=None):
     return torch.min(100 * h0, h1).to(t_dtype)
 
 
+def _per_trajectory_control_norm(norm):
+    """Wrap a state norm so that it returns the worst trajectory's metric.
+
+    The returned callable has the same ``norm(tensor) -> scalar`` signature as
+    the user-facing norm, but the tensor's leading dimension is interpreted as
+    the trajectory (batch) axis: ``norm`` is applied to each trajectory slice and
+    the maximum over trajectories is returned. This makes the initial-step
+    heuristic and any other norm-based control follow the same worst trajectory
+    as the per-step error-ratio aggregation.
+
+    The built-in norms get vectorised implementations; arbitrary custom
+    criteria are evaluated per trajectory slice.
+    """
+    if norm is _rms_norm:
+        return _per_trajectory_rms_max_norm
+    if norm is _linf_norm:
+        return _per_trajectory_linf_max_norm
+
+    def _per_trajectory_norm(tensor):
+        if tensor.ndim == 0:
+            return norm(tensor)
+        ratios = []
+        for b in range(tensor.shape[0]):
+            value = norm(tensor[b])
+            if torch.is_tensor(value):
+                value = value.abs()
+            else:
+                value = torch.as_tensor(value, device=tensor.device, dtype=tensor.dtype)
+            ratios.append(value)
+        return torch.stack(ratios).max()
+
+    return _per_trajectory_norm
+
+
 def _compute_error_ratio(error_estimate, rtol, atol, y0, y1, norm):
-    error_tol = atol + rtol * torch.max(y0.abs(), y1.abs())
-    return norm(error_estimate / error_tol).abs()
+    return norm(error_estimate / _error_tolerance_scale(rtol, atol, y0, y1)).abs()
 
 
 @torch.no_grad()
@@ -227,11 +427,23 @@ def _check_inputs(func, y0, t, rtol, atol, method, options, event_fn, SOLVERS):
         options = {}
     else:
         options = options.copy()
+    options = _normalize_batch_control_options(options)
+    if is_tuple and options.get('per_trajectory_tol'):
+        # A tuple of tensors is flattened into one vector with no recoverable
+        # leading trajectory axis; keep the established tuple (mixed) norm as
+        # the error criterion instead of misinterpreting the flat layout.
+        options['per_trajectory_tol'] = False
     if method is None:
         method = 'dopri5'
     if method not in SOLVERS:
         raise ValueError('Invalid method "{}". Must be one of {}'.format(method,
                                                                          '{"' + '", "'.join(SOLVERS.keys()) + '"}.'))
+
+    if options.get('per_trajectory_tol') and not _supports_per_trajectory_control(SOLVERS[method]):
+        # Per-trajectory control lives in the adaptive Runge-Kutta loop. Other
+        # solvers simply integrate the (batched) system with their own control;
+        # drop the switch so it is not reported as an unexpected option.
+        options.pop('per_trajectory_tol')
 
     if is_tuple:
         # We accept tupled input. This is an abstraction that is hidden from the rest of odeint (exception when
@@ -255,8 +467,9 @@ def _check_inputs(func, y0, t, rtol, atol, method, options, event_fn, SOLVERS):
 
     else:
         if 'norm' in options:
-            # No need to change the norm function.
-            pass
+            # Resolve string norm presets (including the per-trajectory ones);
+            # callable norms are left unchanged.
+            options['norm'] = _resolve_norm(options['norm'])
         else:
             # Else just use the default norm.
             # Technically we don't need to set that here (RKAdaptiveStepsizeODESolver has it as a default), but it

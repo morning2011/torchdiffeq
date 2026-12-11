@@ -13,7 +13,7 @@ from .fixed_adams import AdamsBashforth, AdamsBashforthMoulton
 from .dopri8 import Dopri8Solver
 from .tsit5 import Tsit5Solver
 from .scipy_wrapper import ScipyWrapperODESolver
-from .misc import _check_inputs, _flat_to_shape
+from .misc import _check_inputs, _flat_to_shape, _extract_batch_control_kwargs
 from .interp import _interp_evaluate
 
 SOLVERS = {
@@ -46,7 +46,8 @@ SOLVERS = {
 }
 
 
-def odeint(func, y0, t, *, rtol=1e-7, atol=1e-9, method=None, options=None, event_fn=None):
+def odeint(func, y0, t, *, rtol=1e-7, atol=1e-9, method=None, options=None, event_fn=None,
+           per_trajectory_tol=False, **_extra_kwargs):
     """Integrate a system of ordinary differential equations.
 
     Solves the initial value problem for a non-stiff system of first order ODEs:
@@ -76,6 +77,13 @@ def odeint(func, y0, t, *, rtol=1e-7, atol=1e-9, method=None, options=None, even
         event_fn: Function that maps the state `y` to a Tensor. The solve terminates when
             event_fn evaluates to zero. If this is not None, all but the first elements of
             `t` are ignored.
+        per_trajectory_tol: optional bool. If True and `y0` is a Tensor whose leading
+            dimension indexes the trajectories of a batch, the adaptive error control is
+            performed independently for each trajectory and the shared step size is set
+            by the worst trajectory. This keeps demanding trajectories accurate when the
+            batch also contains easy (e.g. stationary) trajectories, and makes the result
+            invariant to batch splitting and row ordering. Equivalent to passing
+            ``options={'per_trajectory_tol': True}``. Ignored for fixed-step methods.
 
     Returns:
         y: Tensor, where the first dimension corresponds to different
@@ -86,6 +94,14 @@ def odeint(func, y0, t, *, rtol=1e-7, atol=1e-9, method=None, options=None, even
     Raises:
         ValueError: if an invalid `method` is provided.
     """
+
+    batch_alias_enabled, _extra_kwargs = _extract_batch_control_kwargs(_extra_kwargs)
+    if _extra_kwargs:
+        name = next(iter(_extra_kwargs))
+        raise TypeError("odeint() got an unexpected keyword argument '{}'".format(name))
+    if per_trajectory_tol or batch_alias_enabled:
+        options = dict(options or {})
+        options['per_trajectory_tol'] = True
 
     shapes, func, y0, t, rtol, atol, method, options, event_fn, t_is_reversed = _check_inputs(func, y0, t, rtol, atol, method, options, event_fn, SOLVERS)
 

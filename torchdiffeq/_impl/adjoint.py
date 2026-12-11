@@ -2,7 +2,8 @@ import warnings
 import torch
 import torch.nn as nn
 from .odeint import SOLVERS, odeint
-from .misc import _check_inputs, _flat_to_shape, _mixed_norm, _all_callback_names, _all_adjoint_callback_names
+from .misc import (_check_inputs, _flat_to_shape, _mixed_norm, _all_callback_names, _all_adjoint_callback_names,
+                   _normalize_batch_control_options, _extract_batch_control_kwargs, BATCH_CONTROL_OPTION_KEYS)
 
 
 class OdeintAdjointMethod(torch.autograd.Function):
@@ -154,7 +155,21 @@ class OdeintAdjointMethod(torch.autograd.Function):
 
 
 def odeint_adjoint(func, y0, t, *, rtol=1e-7, atol=1e-9, method=None, options=None, event_fn=None,
-                   adjoint_rtol=None, adjoint_atol=None, adjoint_method=None, adjoint_options=None, adjoint_params=None):
+                   adjoint_rtol=None, adjoint_atol=None, adjoint_method=None, adjoint_options=None, adjoint_params=None,
+                   per_trajectory_tol=False, **_extra_kwargs):
+
+    # The per-trajectory precision switch controls the forward batched solve.
+    # Normalise alias spellings and fold the top-level flag into `options`.
+    batch_alias_enabled, _extra_kwargs = _extract_batch_control_kwargs(_extra_kwargs)
+    if _extra_kwargs:
+        name = next(iter(_extra_kwargs))
+        raise TypeError("odeint_adjoint() got an unexpected keyword argument '{}'".format(name))
+    if options is not None:
+        options = _normalize_batch_control_options(options)
+    if per_trajectory_tol or batch_alias_enabled:
+        if options is None:
+            options = {}
+        options['per_trajectory_tol'] = True
 
     # We need this in order to access the variables inside this module,
     # since we have no other way of getting variables along the execution path.
@@ -180,6 +195,13 @@ def odeint_adjoint(func, y0, t, *, rtol=1e-7, atol=1e-9, method=None, options=No
     else:
         # Avoid in-place modifying a user-specified dict.
         adjoint_options = adjoint_options.copy()
+
+    # The adjoint backward solves the augmented (t, y, adj_y, params) system,
+    # whose state is a tuple rather than a batch of independent trajectories;
+    # keep its established composite error criterion instead of applying the
+    # forward batch-axis control to the flattened augmented state.
+    for key in BATCH_CONTROL_OPTION_KEYS:
+        adjoint_options.pop(key, None)
 
     if adjoint_params is None:
         adjoint_params = tuple(find_parameters(func))
